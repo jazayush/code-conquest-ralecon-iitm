@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated engine executable
+Engine/conquest
+Engine/starter_bots/cpp/bot
+
+# Build files
+*.o
+
+# Generated match data
+Engine/.cq/
+Engine/logs/
+Engine/replay.json
+Engine/results.json
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
