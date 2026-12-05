@@ -1,60 +1,229 @@
-# Code Conquest starter kit
+# Code Conquest — Ralecon IITM
 
+A team repository for developing, testing, and benchmarking a Code Conquest bot. The game engine, maps, starter bots, CLI package, and our modular Python bot are kept together so teammates can clone the repository and get started from one place.
+
+## Repository layout
+
+```text
+code-conquest-ralecon-iitm/
+├── Engine/
+│   ├── engine/                  # C++ game-engine source
+│   ├── maps/                    # Tournament map definitions
+│   ├── starter_bots/
+│   │   ├── cpp/                 # C++ reference bot
+│   │   └── python/              # Python reference bot
+│   ├── mybot/                   # Our team bot
+│   │   ├── bot.py               # Entry point, protocol and coordination
+│   │   ├── bot.cmd              # Engine launcher (python3 bot.py)
+│   │   ├── config.py            # Shared constants
+│   │   ├── strategies/
+│   │   │   ├── mining.py
+│   │   │   ├── exploration.py
+│   │   │   ├── combat.py
+│   │   │   └── economy.py
+│   │   └── utils/
+│   │       └── pathfinding.py
+│   ├── Makefile                 # Builds the game engine
+│   └── play_map.py              # Map helper
+├── tools/
+│   ├── code_conquest_cli-*.whl  # CLI installer
+│   └── code-conquest-*.vsix     # Optional VS Code extension
+├── .gitignore
+└── README.md
 ```
-Engine/                  the game engine (C++17) and two starter bots
-  starter_bots/python/   uses every mechanic: rover classes, transfers, scans, coins
-  starter_bots/cpp/      a minimal all-Standard bot
-tools/
-  code-conquest-*.vsix   VS Code extension
-  code_conquest_cli-*.whl  the `cq` command-line tool
+
+## Requirements
+
+The commands below are for Ubuntu/Debian Linux. On Windows, use WSL. You need:
+
+- Python 3 and `venv`
+- `pip`
+- A C++17 compiler and Make (for building the engine)
+- Git
+
+Install system packages:
+
+```bash
+sudo apt update
+sudo apt install -y git python3 python3-venv python3-pip build-essential
 ```
 
-You need **Linux or macOS** (on Windows, use WSL), **g++** (or clang++) and **Python 3.8+**.
+## 1. Clone and set up the project
 
-## Option A: VS Code (easiest)
+```bash
+git clone https://github.com/jazayush/code-conquest-ralecon-iitm.git
+cd code-conquest-ralecon-iitm
 
-1. Install the extension: `code --install-extension tools/code-conquest-0.1.0.vsix`
-   (or Extensions panel → `···` → *Install from VSIX…*). Works in Cursor and VSCodium too.
-2. Open this folder in VS Code and click the Code Conquest icon in the activity bar.
-3. **Bots → +** creates your bot from a starter. Press **▶** on it to play a match; the replay opens in a tab.
+python3 -m venv .venv
+source .venv/bin/activate
+```
 
-**Check** (✓) runs short test games and reports crashes, timeouts and slow turns. **Benchmark** plays many seeds and shows your win rate.
+Install the Code Conquest CLI wheel included in the repository:
 
-## Option B: the `cq` command
-
-```sh
+```bash
 pip install tools/code_conquest_cli-0.1.0-py3-none-any.whl
-cq new mybot                 # or: cq new mybot --lang cpp
-cq run mybot --open          # plays the Python starter bot, opens the replay in your browser
-cq check mybot               # before you submit
-cq bench mybot --vs cpp      # win rate over 10 seeds, both sides
+```
+
+If the wheel filename changes, list the available package with:
+
+```bash
+ls tools/*.whl
+```
+
+Then use the exact filename shown.
+
+## 2. Build the game engine
+
+Build the engine from its directory:
+
+```bash
+cd Engine
+make
+cd ..
+```
+
+This creates `Engine/conquest`. The executable is generated locally and is intentionally ignored by Git; every teammate should build it on their own machine.
+
+To rebuild from scratch:
+
+```bash
+cd Engine
+make clean
+make
+cd ..
+```
+
+## 3. Check and benchmark our bot
+
+Run these commands from the repository root with the virtual environment activated:
+
+```bash
+cq check Engine/mybot
+cq bench Engine/mybot --vs cpp
+cq bench Engine/mybot --vs python
+```
+
+- `cq check` runs validation games and reports bot errors, timeouts, and other engine warnings.
+- `cq bench` runs multiple games with different seeds and seats and reports wins, losses, draws, win rate, and average score.
+
+You can also see the CLI's available commands with:
+
+```bash
 cq --help
 ```
 
-Run `cq` from this folder (it finds `Engine/` by itself), or run `cq setup path/to/Engine` once to use it anywhere.
+## 4. Run a match directly
 
-## Option C: just the engine
+The game engine can also be run directly. From the repository root:
 
-```sh
-cd Engine && make
-./conquest starter_bots/python starter_bots/cpp     # writes replay.json, bot stderr in logs/
-./conquest --help
+```bash
+cd Engine
+./conquest starter_bots/python starter_bots/cpp
 ```
 
-## Tournament maps
+The engine writes replay data and logs under `Engine/`. Generated match files are local artifacts and are not intended to be committed.
 
-Matches are played on a fixed set of 20 maps (square and rectangular, from 24x40 to 48x32). Every map is symmetric, so both sides get the same layout. They are listed in `Engine/maps/maps.json`.
+For map-specific help:
 
-```sh
-cd Engine && make
-python3 play_map.py --list                                       # the maps
-python3 play_map.py m06 starter_bots/python starter_bots/cpp     # play map m06
+```bash
+python3 play_map.py --help
 ```
 
-A map is just a seed plus a size, so `./conquest -s 129 --width 40 --height 24 ...` is the same as `m06`. Practise on all of them: your bot should not depend on one layout.
+## Our bot architecture
 
-## Rules of thumb
+The bot entry point remains `Engine/mybot/bot.py`. It reads the game protocol, maintains shared game state, coordinates decisions, and prints commands. Strategy modules are imported by that entry point:
 
-- A bot is a folder with `bot.cmd`: one line, the command that starts it (e.g. `python3 bot.py`).
-- **stdout is for commands only.** Print debug output to stderr, and flush stdout after every answer.
-- The same seed with the same bots always gives the same game.
+| File | Responsibility |
+|---|---|
+| `strategies/mining.py` | Mining, cargo handling, and carrier behaviour |
+| `strategies/exploration.py` | Scout exploration and scanning |
+| `strategies/combat.py` | Enemy targeting and attacks |
+| `strategies/economy.py` | Rover spawning and team upgrades |
+| `utils/pathfinding.py` | Shared distance and BFS movement helpers |
+| `config.py` | Directions, upgrades, and strategy constants |
+| `bot.py` | Protocol parsing, shared state, strategy coordination, output |
+
+Keep these files in their existing relative locations. The bot imports the modules by package path, so moving individual files can break startup.
+
+## Team contribution workflow
+
+Work on a separate branch. Do not commit directly to `master`.
+
+Create a branch for your task:
+
+```bash
+git switch master
+git pull
+git switch -c feature/mining-improvements
+```
+
+After making changes, test the bot:
+
+```bash
+cq check Engine/mybot
+cq bench Engine/mybot --vs cpp
+cq bench Engine/mybot --vs python
+```
+
+Commit and push your branch:
+
+```bash
+git add Engine/mybot/
+git commit -m "Improve mining strategy"
+git push -u origin feature/mining-improvements
+```
+
+Then open a Pull Request on GitHub targeting `master`. Explain what changed and include relevant checker/benchmark results. Merge after review and successful testing.
+
+### Suggested areas of ownership
+
+- Mining: `Engine/mybot/strategies/mining.py`
+- Exploration: `Engine/mybot/strategies/exploration.py`
+- Combat: `Engine/mybot/strategies/combat.py`
+- Economy: `Engine/mybot/strategies/economy.py`
+- Integration and final benchmarking: `Engine/mybot/bot.py`
+
+Coordinate changes to shared files such as `bot.py`, `config.py`, and `utils/pathfinding.py` before editing them.
+
+## Important bot protocol rule
+
+The engine communicates with the bot through standard input and output. **Keep standard output reserved for game commands only.** Print debugging information to standard error, and flush command output as required by the protocol. Do not add interactive prompts or extra text to standard output.
+
+## Files that should not be committed
+
+The repository's `.gitignore` excludes local/generated files such as:
+
+- Python bytecode and `__pycache__/`
+- Virtual environments such as `.venv/`
+- The locally compiled `Engine/conquest` binary
+- Match logs, replay data, and generated engine state
+- IDE-specific local settings
+
+The engine source, Makefile, maps, starter bots, our bot source, and CLI installer are the shared project files.
+
+## Troubleshooting
+
+**`cq: command not found`**
+
+Activate the virtual environment and install the wheel:
+
+```bash
+source .venv/bin/activate
+pip install tools/code_conquest_cli-0.1.0-py3-none-any.whl
+```
+
+**`Engine/conquest: No such file or directory`**
+
+Build the engine:
+
+```bash
+cd Engine && make
+```
+
+**Bot import errors**
+
+Run the checks from the repository root and preserve the folder structure under `Engine/mybot/`. Make sure `strategies/__init__.py` and `utils/__init__.py` exist.
+
+**Before submitting strategy changes**
+
+Run `cq check` and benchmark against both reference bots. Compare results over the same opponent settings; a single match is not enough to judge a strategy change.
