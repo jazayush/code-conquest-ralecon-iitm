@@ -11,6 +11,7 @@ Engine/logs/
 Engine/replay.json
 Engine/results.json
 
+details.md
 .vscode/
 .idea/
 
