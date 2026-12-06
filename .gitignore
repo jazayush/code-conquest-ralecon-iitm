@@ -18,3 +18,7 @@ details.md
 .DS_Store
 Thumbs.db
 map-tests
+
+benchmark_all.py
+benchmark_results/
+results/
