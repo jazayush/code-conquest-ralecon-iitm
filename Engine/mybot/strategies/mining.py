@@ -17,7 +17,7 @@ def handle(bot, rover, commands, move, near_home, carriers):
     if rover_class == "CARRIER":
         # Fill from nearby miners, then return home once two-thirds full.
         if rover["cargo"] >= bot.cargo_cap(rover) * 2 // 3:
-            move(rover, near_home)
+            move(rover, near_home, "home")
         else:
             miners = {
                 (miner["x"], miner["y"])
@@ -54,7 +54,7 @@ def handle(bot, rover, commands, move, near_home, carriers):
             return True
 
     if room <= 0:
-        move(rover, near_home)
+        move(rover, near_home, "home")
     elif bot.ore.get(position, 0) > 0:
         commands.append(f"X {rover['id']}")
     else:
@@ -64,6 +64,8 @@ def handle(bot, rover, commands, move, near_home, carriers):
                 bot.ore.get(cell, 0) > 0
                 and cell not in bot._claimed
                 and bot.tile.get(cell) != "~"
+                and cell not in bot.enemy_zone      # CHANGE: don't mine within reach of enemies
+                and cell not in bot.death_zone      # CHANGE: nor where we just lost a rover
             ),
         )
 
