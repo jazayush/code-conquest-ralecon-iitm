@@ -2,7 +2,7 @@
 
 import time
 
-from config import DIRS
+from config import DIRS, USE_PORTALS
 
 STEPS = list(DIRS.values())          # N, E, S, W: the search order (keeps tie-breaks stable)
 
@@ -28,10 +28,17 @@ def build_grid(bot):
     tile, danger = bot.tile, bot.danger
     ok = {(x, y) for x in range(bot.W) for y in range(bot.H) if tile.get((x, y), ".") not in "#HP"}
     nbr_all, nbr_safe = {}, {}
+    # V3 (E2): a known portal end is a node whose neighbours are those of its partner (a rover stepping
+    # onto it comes out at the partner), reachable from the walkable cells next to it.
+    warp = {p: q for p, q in bot.portals.items() if tile.get(p) == "P"} if USE_PORTALS else {}
     for (x, y) in ok:
-        lst = [(x + dx, y + dy) for dx, dy in STEPS if (x + dx, y + dy) in ok]
+        lst = [(x + dx, y + dy) for dx, dy in STEPS if (x + dx, y + dy) in ok or (x + dx, y + dy) in warp]
         nbr_all[(x, y)] = lst
         nbr_safe[(x, y)] = [c for c in lst if c not in danger]
+    for p, (qx, qy) in warp.items():
+        lst = [(qx + dx, qy + dy) for dx, dy in STEPS if (qx + dx, qy + dy) in ok]
+        nbr_all[p] = lst
+        nbr_safe[p] = [c for c in lst if c not in danger]
     bot.nbr_all, bot.nbr_safe = nbr_all, nbr_safe
 
 
@@ -39,7 +46,9 @@ def _neighbours(bot, start):
     """Neighbour table for a search from start (ignores turret zones if we are already inside one)."""
     inside = start in bot.danger
     table = bot.nbr_all if inside else bot.nbr_safe
-    if start not in table:           # e.g. standing on a cell we remember as a mine
+    # e.g. standing on a cell we remember as a mine, or (E2) on a portal end: its warp edges are for rovers
+    # stepping onto it, not for one already standing there
+    if start not in table or (USE_PORTALS and start in bot.portals):
         table = dict(table)
         table[start] = [(start[0] + dx, start[1] + dy) for dx, dy in STEPS
                         if (start[0] + dx, start[1] + dy) in bot.nbr_all
@@ -87,12 +96,74 @@ def bfs_plan(bot, start, is_goal, blocked):
     return None
 
 
-def distance_map(bot, sources):
+def cost_plan(bot, start, is_goal, blocked, heat, extra):
+    """V2 (M3): like bfs_plan, but a step into a cell in heat costs 1 + extra (bucket queue). Heated cells
+    are expensive, not walls, so a rover is never trapped. Returns (first cell, goal cell) or None."""
+    if out_of_time(bot):
+        return None
+    nbr = _neighbours(bot, start)
+    best = {start: 0}
+    first = {start: None}
+    buckets = [[start]]
+    d = 0
+    while d < len(buckets):
+        for cur in buckets[d]:
+            if best[cur] != d:
+                continue
+            if cur != start and is_goal(cur):
+                return first[cur], cur
+            f = first[cur]
+            for nxt in nbr[cur]:
+                if nxt in blocked:
+                    continue
+                nd = d + 1 + (extra if nxt in heat else 0)
+                if nd < best.get(nxt, 1 << 30):
+                    best[nxt] = nd
+                    first[nxt] = nxt if f is None else f
+                    while len(buckets) <= nd:
+                        buckets.append([])
+                    buckets[nd].append(nxt)
+        d += 1
+    return None
+
+
+def weighted_plan(bot, start, is_goal, blocked, extra):
+    """V3 (C4): like cost_plan, but extra is a dict cell -> extra cost of stepping into it."""
+    if out_of_time(bot):
+        return None
+    nbr = _neighbours(bot, start)
+    best = {start: 0}
+    first = {start: None}
+    buckets = [[start]]
+    d = 0
+    get = extra.get
+    while d < len(buckets):
+        for cur in buckets[d]:
+            if best[cur] != d:
+                continue
+            if cur != start and is_goal(cur):
+                return first[cur], cur
+            f = first[cur]
+            for nxt in nbr[cur]:
+                if nxt in blocked:
+                    continue
+                nd = d + 1 + get(nxt, 0)
+                if nd < best.get(nxt, 1 << 30):
+                    best[nxt] = nd
+                    first[nxt] = nxt if f is None else f
+                    while len(buckets) <= nd:
+                        buckets.append([])
+                    buckets[nd].append(nxt)
+        d += 1
+    return None
+
+
+def distance_map(bot, sources, table=None):
     """BFS distance from a set of source cells to every reachable cell (ignores rovers)."""
     dist = {s: 0 for s in sources}
     queue = list(sources)
     head = 0
-    nbr = bot.nbr_safe
+    nbr = bot.nbr_safe if table is None else table
     while head < len(queue):
         cur = queue[head]
         head += 1

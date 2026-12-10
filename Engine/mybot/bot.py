@@ -8,9 +8,14 @@ Specialized decisions are delegated to strategies/ and movement to utils/.
 import sys
 import time
 
+from config import HEAT_MEMORY, HEAT_RADIUS, HEAT_COST, HEAT_ARMY_ONLY, ARMY_OWN_HALF
+from config import FLEE_THREAT, FLEE_HOME, FLEE_WOUNDED, NEAR_COST, OIL_COST, OIL_NEAR
+from config import LATE_GUARD, LATE_HEAT_RADIUS, LATE_HOME_CARGO, LATE_FDIST, STD_AVOID, FLEE_WEAK
+from config import SURVEY, MIRROR, WATCH, ZONE_PLAN, USE_PORTALS, PORTAL_FROM
 from config import DIRS, UPGRADES, THREAT_RADIUS, FLEE_RADIUS, DEATH_MEMORY, DEATH_RADIUS, HOME_ALERT, RESPONDER_RANGE, HOME_NO_FLEE, RESPONDERS, PORTAL_GUARDS, MAX_GUARDS, GUARD_MIN_ROVERS, GUARD_CLASS, LOSS_ALERT, LOSS_WINDOW, ADAPT
-from strategies import combat, economy, exploration, mining
-from utils.pathfinding import bfs_plan, bfs_step, build_grid, distance, passable, distance_map
+from strategies import combat, economy, exploration, mining, survey, zones
+from strategies.profile import Profile
+from utils.pathfinding import bfs_plan, bfs_step, build_grid, distance, passable, distance_map, cost_plan, weighted_plan
 
 
 def log(*args):
@@ -74,6 +79,25 @@ class Bot:
         self.prev_hp = {}     # rover id -> hp last turn
         self.prev_enemy_cells = []   # enemy positions last turn (attacks use start-of-turn positions)
         self.mine_hits = 0    # our rovers hit by a concealed mine so far (estimated)
+        self.prev_enemies = []   # (position, owner) of enemies last turn
+        self.profile = Profile()  # V2 (M2): what the opponents are doing
+        self.ore_turn = {}        # V2 (M5): cell -> turn its ore was last seen
+        self.orbits = self._symmetry_orbits()
+        self._ore_est = (-99, 0)
+        self.ore_known = 0.0
+        self.heat_seen = {}       # V2 (M3): cell -> last turn an enemy fighter was seen on or next to it
+        self.gate_closed = False  # V3 (C5): the spawn gate (C2) has closed once
+        self.late_guard = False
+        self.covered = set()      # V3 (C9): cells where a mine would be known to us (sensed or scanned)
+        self.scout_built = False  # V3 (C9): the survey SCOUT has appeared
+        self.survey_done = 0
+        self.share = {}
+        self.reserve = None       # V3 (C11): the ore cells held back, once fixed
+        self.portal_tried = set() # V3 (E2): portal ends a rover has tried
+        self.portal_runner = None
+        self.reserve_open = True
+        self.orbit_of = {c: orb for orb in self.orbits for c in orb}
+        self._logged = set()
 
     def read_turn(self):
         """Parse the current TURN block and update the bot's world state."""
@@ -109,9 +133,11 @@ class Bot:
         # detection range, so only forget it when a cell we sense now shows clear or a rover stands on it.
         sensed = self._sensed_cells()
         occupied = {(r["x"], r["y"]) for r in self.my_rovers + self.enemies}
+        seen_now = []
         for _ in range(int(next(iterator).split()[1])):
             x, y, tile_type, ore_amount, coin_amount = next(iterator).split()
             position = (int(x), int(y))
+            seen_now.append(position)
             if tile_type == "H":
                 self.mines.add(position)
             elif position in self.mines and (position in sensed or position in occupied):
@@ -121,15 +147,28 @@ class Bot:
                 self.tile[position] = tile_type
                 self.grid_key = None          # walkable grid must be rebuilt
             self.ore[position] = int(ore_amount)
+            self.ore_turn[position] = self.turn
             self.coins[position] = int(coin_amount)
+        survey.update(self)
+        if any(r["cls"] == "SCOUT" for r in self.my_rovers):
+            self.scout_built = True
+        if MIRROR:
+            survey.mirror_cells(self, seen_now)
 
         for _ in range(int(next(iterator).split()[1])):
             ax, ay, bx, by = map(int, next(iterator).split())
+            if USE_PORTALS and (ax, ay) not in self.portals:
+                self.grid_key = None      # V3 (E2): a new pair is a new shortcut
             self.portals[(ax, ay)] = (bx, by)
             self.portals[(bx, by)] = (ax, ay)
 
         for _ in range(int(next(iterator).split()[1])):
             log(f"[turn {self.turn}] engine warning: {next(iterator)}")
+
+    def log_once(self, key, msg):
+        if key not in self._logged:
+            self._logged.add(key)
+            log(msg)
 
     def _sensed_cells(self):
         """Cells inside our mine-detection range this turn (engine: dx*dx + dy*dy <= r*r + r)."""
@@ -145,6 +184,47 @@ class Bot:
                     if dx * dx + dy * dy <= rad * rad + rad:
                         cells.add((x0 + dx, y0 + dy))
         return cells
+
+    def _symmetry_orbits(self):
+        """V2 (M5): the map is symmetric (2 players: 180° rotation; 4: mirrored on both axes). Keep the
+        transforms that map the set of vaults onto itself and group every cell with its images."""
+        W, H = self.W, self.H
+        moves = [lambda x, y: (W - 1 - x, H - 1 - y), lambda x, y: (W - 1 - x, y), lambda x, y: (x, H - 1 - y)]
+        vaults = set(self.vaults.values())
+        group = [g for g in moves if {g(*v) for v in vaults} == vaults]
+        seen, orbits = set(), []
+        for y in range(H):
+            for x in range(W):
+                if (x, y) in seen:
+                    continue
+                orb = {(x, y)} | {g(x, y) for g in group}
+                seen |= orb
+                orbits.append(tuple(orb))
+        return orbits
+
+    def ore_left(self):
+        """V2 (M5): estimated ore still on the map. Each cell takes its own last-seen value, unless a mirror
+        image of it was seen more recently: then the opponents are assumed to deplete their side as we do
+        ours. Cells never seen (nor any image) get the average of the cells we know."""
+        if 0 <= self.turn - self._ore_est[0] < 3:      # refreshed every 3 turns (speed)
+            return self._ore_est[1]
+        seen_at, ore = self.ore_turn, self.ore
+        total, known, unknown = 0, 0, 0
+        for orb in self.orbits:
+            fresh = max(orb, key=lambda c: seen_at.get(c, -1))
+            tf = seen_at.get(fresh, -1)
+            if tf < 0:
+                unknown += len(orb)
+                continue
+            for c in orb:
+                t = seen_at.get(c, -1)
+                total += ore[c] if t >= 0 and tf - t <= 20 else ore[fresh]
+            known += len(orb)
+        if known:
+            total += total * unknown // known
+        self.ore_known = known / max(1, known + unknown)
+        self._ore_est = (self.turn, total)
+        return total
 
     # Shared game-state helpers used by all strategy modules.
     def level(self, name):
@@ -189,6 +269,13 @@ class Bot:
         if getattr(self, "grid_key", None) != key:
             build_grid(self)
             self.grid_key = key
+            # V2 (M3): walking distance to the nearest enemy vault (decides which half an ore cell is on)
+            if ARMY_OWN_HALF:
+                others = [v for p, v in self.vaults.items() if p != self.me]
+                self.enemy_dist = distance_map(self, others, self.nbr_all)
+        # V3 (C9/C10): each cell's share of the way to the enemy vault (refreshed every 10 turns)
+        if (SURVEY in ("scout", "both") or WATCH or ZONE_PLAN) and (not self.share or self.turn % 10 == 0):
+            survey.setup(self)
         dr = self.cfg["deposit_range"]
         hx, hy = self.home
         sources = [(hx + dx, hy + dy) for dx in range(-dr, dr + 1) for dy in range(-dr, dr + 1)
@@ -218,9 +305,14 @@ class Bot:
                     self.enemy_zone.add((e["x"] + dx, e["y"] + dy))
         # cells next to where our rovers were lost recently
         alive = {r["id"] for r in self.my_rovers}
+        combat_losses = []   # V2: owners of the enemies in range of each rover we lost in combat
         for rid, p in self.prev_pos.items():
             if rid not in alive:
                 self.deaths.append((self.turn, p))
+                owners = {o for c, o in self.prev_enemies if distance(c, p) <= rng}
+                if owners:
+                    combat_losses.append(owners)
+                    self.log_once("loss", f"[turn {self.turn}] first combat loss")
         # CHANGE: count mine hits. With no enemy in attack range at the start of last turn, a rover that
         # moved and lost >= hazard_damage HP, or vanished, was hit by a concealed mine.
         hz = self.cfg.get("hazard_damage", 60)
@@ -233,11 +325,32 @@ class Bot:
                 self.mine_hits += 1
         self.prev_hp = {r["id"]: r["hp"] for r in self.my_rovers}
         self.prev_enemy_cells = [(e["x"], e["y"]) for e in self.enemies]
+        self.prev_enemies = [((e["x"], e["y"]), e["owner"]) for e in self.enemies]
         self.prev_pos = {r["id"]: (r["x"], r["y"]) for r in self.my_rovers}
-        self.losses = [(t, p) for t, p in self.losses + [x for x in self.deaths if x[0] == self.turn]
+        # V2 (M2): only combat losses (an enemy was in attack range) count as being attacked.
+        self.losses = [(t, o) for t, o in self.losses + [(self.turn, o) for o in combat_losses]
                        if self.turn - t <= LOSS_WINDOW]
         self.under_attack = ADAPT and len(self.losses) >= LOSS_ALERT
+        self.profile.update(self, combat_losses)
+        economy.track(self, combat_losses)   # V3: real spawns (C8), income and losses (C2, C6)
         self.deaths = [(t, p) for t, p in self.deaths if self.turn - t <= DEATH_MEMORY]
+        # V2 (M3): heat = cells where an enemy fighter was seen within HEAT_MEMORY turns (our turret
+        # zone excluded: we fight there).
+        tr = self.cfg["turret_range"]
+        # V3 (C5): the late guard (ARMY, and no more spawns) widens heat
+        self.late_guard = LATE_GUARD and self.profile.label == "ARMY" and self.gate_closed
+        hr = LATE_HEAT_RADIUS if self.late_guard else HEAT_RADIUS
+        for e in self.fighters:
+            for dx in range(-hr, hr + 1):
+                for dy in range(-(hr - abs(dx)), hr - abs(dx) + 1):
+                    self.heat_seen[(e["x"] + dx, e["y"] + dy)] = self.turn
+        self.heat_seen = {c: t for c, t in self.heat_seen.items() if self.turn - t <= HEAT_MEMORY}
+        self.heat = {c for c in self.heat_seen if distance(c, self.home) > tr} \
+            if not HEAT_ARMY_ONLY or self.profile.label == "ARMY" else set()
+        far = 1 << 30
+        self.own_half = (lambda c: self.home_dist.get(c, far) <= self.enemy_dist.get(c, far)) \
+            if ARMY_OWN_HALF and self.profile.label == "ARMY" else None
+        zones.update(self)    # V3 (C11)
         self.death_zone = set()
         for _, (x, y) in self.deaths:
             for dx in range(-DEATH_RADIUS, DEATH_RADIUS + 1):
@@ -251,6 +364,99 @@ class Bot:
                           for dy in range(-(tr - abs(dx)), tr - abs(dx) + 1)}
         self.intruders = [e for e in self.enemies
                           if distance((e["x"], e["y"]), self.home) <= tr + HOME_ALERT]
+        self._threat_map()
+
+    def _threat_map(self):
+        """V3 (C4): fdist = walking distance (up to 6) from the nearest visible enemy fighter that is not
+        inside our turret zone (those are fought, HOME_NO_FLEE); near_cost = extra path cost per cell for
+        non-fighters (cells a fighter can reach next turn, and oil near fighters)."""
+        self.fdist, self.near_cost = {}, {}
+        # STD_AVOID: our STANDARDs avoid fighters too while they would lose a one-on-one duel (C3's test)
+        self.std_weak = STD_AVOID and FLEE_THREAT and not economy.duel_ok(self)
+        if not FLEE_THREAT:
+            return
+        srcs = [(e["x"], e["y"]) for e in self.fighters
+                if not (HOME_NO_FLEE and (e["x"], e["y"]) in self.home_zone)]
+        if not srcs:
+            return
+        nbr = self.nbr_all
+        dist = {s: 0 for s in srcs}
+        queue = list(dist)
+        head = 0
+        while head < len(queue):
+            cur = queue[head]
+            head += 1
+            d = dist[cur] + 1
+            if d > 6:
+                continue
+            nxt_cells = nbr.get(cur)
+            if nxt_cells is None:     # a fighter on a cell we do not treat as walkable (e.g. a portal)
+                nxt_cells = [(cur[0] + dx, cur[1] + dy) for dx, dy in DIRS.values()
+                             if (cur[0] + dx, cur[1] + dy) in nbr]
+            for nxt in nxt_cells:
+                if nxt not in dist:
+                    dist[nxt] = d
+                    queue.append(nxt)
+        self.fdist = dist
+        home_zone, tile = self.home_zone, self.tile
+        cost = {}
+        for c, d in dist.items():
+            if c in home_zone:
+                continue
+            extra = NEAR_COST if d <= 2 else 0
+            if d <= OIL_NEAR and tile.get(c) == "~":
+                extra += OIL_COST
+            if extra:
+                cost[c] = extra
+        self.near_cost = cost
+
+    def avoids(self, rover):
+        """V3 (C4): does this rover keep out of reach of enemy fighters? Non-fighters always; STANDARDs
+        (STD_AVOID) while they would lose a duel, outside our turret zone."""
+        if rover["cls"] != "STANDARD":
+            return True
+        return self.std_weak and (rover["x"], rover["y"]) not in self.home_zone
+
+    def _flee(self, rover, intents, claimed, fixed, enemy_cells):
+        """V3 (C4): one step away from enemy fighters. Candidates are staying and the free neighbours.
+        Key: safe next turn (fdist >= 3; entering oil counts one less, since the rover is then stuck for a
+        turn), then (FLEE_HOME) nearer home, then further from fighters. Weak enemies (MINERs etc.) only
+        threaten adjacent cells. Returns True when the rover's turn is decided (a move, or staying put)."""
+        pos = (rover["x"], rover["y"])
+        rng = self.cfg["attack_range"]
+        weak = [(e["x"], e["y"]) for e in self.enemies if e not in self.fighters
+                and not (HOME_NO_FLEE and (e["x"], e["y"]) in self.home_zone)] if rover["cls"] != "STANDARD" else []
+
+        def eff(c):
+            v = self.fdist.get(c, 7)
+            if c != pos and self.tile.get(c) == "~":
+                v -= 1
+            if any(distance(c, w) <= rng + (0 if c == pos else 1) for w in weak):
+                v = min(v, 2)
+            return v
+
+        cands = [pos]
+        if not rover["stuck"]:
+            for dx, dy in DIRS.values():
+                c = (pos[0] + dx, pos[1] + dy)
+                if c in enemy_cells or c in fixed:
+                    continue
+                if not passable(self, c, (), () if pos in self.danger else self.danger):
+                    continue
+                cands.append(c)
+        hd = self.home_dist
+        # FLEE_HOME "fighters": home only counts when a fighter is the threat (not a weak enemy)
+        home = FLEE_HOME is True or (FLEE_HOME == "fighters" and self.fdist.get(pos, 99) <= FLEE_RADIUS + 1)
+        key = lambda c: (min(eff(c), 3), -hd.get(c, 999) if home else 0, eff(c), c == pos)
+        ranked = sorted(cands, key=key, reverse=True)
+        best = ranked[0]
+        if best == pos:
+            return False      # nothing better than staying put
+        better = [c for c in ranked if key(c) > key(pos)]
+        intents[rover["id"]] = (best, best, "flee")
+        self.flee_opts[rover["id"]] = better
+        claimed.add(best)
+        return True
 
     def enemy_attack(self, e):
         lv = self.players.get(e["owner"], {}).get("levels", {}).get("WEAPON", 0)
@@ -290,6 +496,8 @@ class Bot:
                 if r["cls"] in ("MINER", "STANDARD") and self.ore.get((r["x"], r["y"]), 0) > 0
                 and r["cargo"] < self.cargo_cap(r)}
         intents = {}          # rover id -> (first cell, goal cell, kind)
+        self.flee_opts = {}   # V3 (C4): rover id -> fallback flee cells, best first
+        self.hold = set()     # V3 (E1): cells of rovers that must not be pushed this turn
 
         def move(rover, goal, kind="go"):
             """Plan one move for this rover towards the nearest cell where goal(cell) holds.
@@ -301,9 +509,19 @@ class Bot:
             avoid = self.avoid.get(rover["id"])
             if avoid:
                 walls = walls | {avoid}
-            plan = bfs_plan(self, position, goal, walls)
+            search = bfs_plan
+            if self.near_cost and self.avoids(rover):   # V3 (C4): so is reach of fighters, and oil
+                extra = self.near_cost
+                if self.heat:
+                    extra = dict(extra)
+                    for c in self.heat:
+                        extra[c] = extra.get(c, 0) + HEAT_COST
+                search = lambda b, s, g, w: weighted_plan(b, s, g, w, extra)
+            elif self.heat and rover["cls"] != "STANDARD":      # V2 (M3): heat is expensive for non-fighters
+                search = lambda b, s, g, w: cost_plan(b, s, g, w, self.heat, HEAT_COST)
+            plan = search(self, position, goal, walls)
             if plan is None and busy:
-                plan = bfs_plan(self, position, goal, (walls - busy) | fixed)
+                plan = search(self, position, goal, (walls - busy) | fixed)
             if plan is None:
                 return False
             intents[rover["id"]] = (plan[0], plan[1], kind)
@@ -318,6 +536,10 @@ class Bot:
             if combat.handle(self, rover, commands):
                 return
 
+            # V2 (M4): a STANDARD about to meet a stronger group walks back into our turret zone.
+            if combat.should_retreat(self, rover) and move(rover, lambda c: c in self.home_zone, "flee"):
+                return
+
             # CHANGE: STANDARDs near home converge on enemies at our vault.
             if RESPONDERS and rover["cls"] == "STANDARD" and self.intruders:
                 d = self.home_dist.get(position)
@@ -326,14 +548,41 @@ class Bot:
                     if move(rover, lambda c: any(distance(c, t) <= 1 for t in spots), "flee"):
                         return
 
+            # V3 (C4): non-fighters keep out of reach of enemy fighters (one step, safest first).
+            if FLEE_THREAT and self.avoids(rover):
+                fd = self.fdist.get(position, 99)
+                rng = self.cfg["attack_range"]
+                trigger = fd <= FLEE_RADIUS or FLEE_WEAK and rover["cls"] != "STANDARD" and any(
+                    e not in self.fighters and distance((e["x"], e["y"]), position) <= rng
+                    and not (HOME_NO_FLEE and (e["x"], e["y"]) in self.home_zone) for e in self.enemies)
+                if not trigger and FLEE_WOUNDED and fd == FLEE_RADIUS + 1:
+                    near = sum(self.enemy_attack(e) for e in self.fighters
+                               if distance((e["x"], e["y"]), position) <= FLEE_RADIUS + 1)
+                    trigger = 2 * near >= rover["hp"]
+                if trigger:
+                    if self._flee(rover, intents, claimed, fixed, enemy_cells):
+                        return
+                    # staying is safest: mine if we can, otherwise wait
+                    if room > 0 and rover["cls"] in ("MINER", "STANDARD") and self.ore.get(position, 0) > 0:
+                        commands.append(f"X {rover['id']}")
+                    return
+
             # CHANGE: non-fighters step away from adjacent enemies instead of dying in place.
-            if rover["cls"] != "STANDARD":
+            elif rover["cls"] != "STANDARD":
                 rng = self.cfg["attack_range"]
                 threats = [((e["x"], e["y"]), FLEE_RADIUS if e in self.fighters else rng + 1)
                            for e in self.enemies
                            if not (HOME_NO_FLEE and (e["x"], e["y"]) in self.home_zone)   # CHANGE: fight those
                            and distance((e["x"], e["y"]), position) <= (FLEE_RADIUS if e in self.fighters else rng)]
                 if threats and move(rover, lambda c: all(distance(c, t) > r for t, r in threats), "flee"):
+                    return
+
+            # V3 (C5): late against an army, a loaded rover near enemy fighters banks what it carries
+            if self.late_guard and rover["cargo"] >= LATE_HOME_CARGO * self.cargo_cap(rover) and (
+                    self.fdist.get(position, 99) <= LATE_FDIST
+                    or any((position[0] + dx, position[1] + dy) in self.heat
+                           for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)))):
+                if move(rover, near_home, "home"):
                     return
 
             # CHANGE: end-game recall - bring cargo home before the game ends.
@@ -347,6 +596,8 @@ class Bot:
             coin_goal = lambda cell: (
                 self.coins.get(cell, 0) > 0
                 and (cell not in claimed or cell == position)
+                and (not self.avoids(rover)           # V3 (C4): non-fighters skip coins next to the
+                     or self.fdist.get(cell, 99) > 2)  # fighters that dropped them
             )
             if (
                 room > 0
@@ -359,6 +610,11 @@ class Bot:
                 return
 
             # Specialized decisions.
+
+            if survey.handle_scout(self, rover, commands, move, bank_state):     # V3 (C9, C10)
+                return
+            if survey.maybe_scan(self, rover, commands, bank_state):
+                return
 
             if exploration.handle(
                 self, rover, commands, move, bank_state
@@ -378,18 +634,61 @@ class Bot:
                 busy.discard((rover["x"], rover["y"]))
 
         guarding = self._portal_guards(commands, fixed, busy, claimed, move, attacked)
+        if USE_PORTALS:
+            guarding = guarding | self._portal_try(commands, fixed, busy, claimed, move, attacked)
 
-        for rover in self.my_rovers:
+        order = self.my_rovers
+        if FLEE_THREAT and self.fdist:
+            # V3 (C4): threatened rovers plan first (before the time budget runs out, and before others
+            # claim the cells they need)
+            order = sorted(order, key=lambda r: self.fdist.get((r["x"], r["y"]), 99))
+        for rover in order:
             if rover["id"] in attacked or rover["id"] in guarding:
                 continue
             before = len(commands)
             act(rover)
             busy.discard((rover["x"], rover["y"]))
-            if len(commands) > before:          # mine / attack / transfer / scan: stays put
+            if len(commands) > before or (rover["x"], rover["y"]) in self.hold:   # mine / attack / transfer / scan / wait
                 fixed.add((rover["x"], rover["y"]))
 
         self._resolve_moves(intents, fixed, enemy_cells, commands)
         return commands
+
+    def _portal_try(self, commands, fixed, busy, claimed, move, attacked):
+        """V3 (E2): a portal pair becomes known only by travelling through it. One empty STANDARD at a time
+        walks to the nearest unknown portal end in our half (from turn PORTAL_FROM) and steps onto it.
+        Returns the id of the rover handled here, if any."""
+        if self.turn < PORTAL_FROM:
+            return set()
+        hd = self.home_dist
+        unknown = [c for c, t in self.tile.items() if t == "P" and c not in self.portals
+                   and c not in self.portal_tried and any((c[0] + dx, c[1] + dy) in hd for dx, dy in DIRS.values())]
+        others = [v for q, v in self.vaults.items() if q != self.me]
+        unknown = [c for c in unknown if distance(c, self.home) < min(distance(c, v) for v in others)]
+        if not unknown:
+            return set()
+        cands = [r for r in self.my_rovers if r["cls"] == "STANDARD" and r["cargo"] == 0
+                 and r["id"] not in attacked and not r["stuck"]]
+        if not cands:
+            return set()
+        r = self.portal_runner if self.portal_runner in {c["id"] for c in cands} else None
+        rover = next((c for c in cands if c["id"] == r), None) or min(
+            cands, key=lambda c: min(distance((c["x"], c["y"]), p) for p in unknown))
+        self.portal_runner = rover["id"]
+        pos = (rover["x"], rover["y"])
+        target = min(unknown, key=lambda p: distance(pos, p))
+        if distance(pos, target) == 1:
+            if target not in claimed:
+                d = next(k for k, (dx, dy) in DIRS.items() if (pos[0] + dx, pos[1] + dy) == target)
+                commands.append(f"M {rover['id']} {d}")
+                fixed.add(pos)
+                claimed.add(target)
+                self.portal_tried.add(target)       # learnt if the exit was free; otherwise not retried
+            return {rover["id"]}
+        if move(rover, lambda c: distance(c, target) == 1):
+            return {rover["id"]}
+        self.portal_tried.add(target)             # unreachable for now
+        return set()
 
     def _portal_guards(self, commands, fixed, busy, claimed, move, attacked):
         """CHANGE: a rover standing on a portal tile blocks it both ways (nobody can step onto it, and
@@ -495,10 +794,14 @@ class Bot:
                 if c == pusher or c == self.avoid.get(rid):
                     continue
                 if not passable(self, c, (), () if here in self.danger else self.danger):
-                    continue
+                    # V3 (E2): a portal end only as the planned step
+                    if not (USE_PORTALS and rid in intents and intents[rid][0] == c and c in self.portals):
+                        continue
                 cells.append(c)
             if rid in intents:
                 first = intents[rid][0]
+                if rid in self.flee_opts:      # V3 (C4): the flee's own ranking (every one beats staying)
+                    return [c for c in self.flee_opts[rid] if c in cells]
                 rest = sorted((c for c in cells if c != first), key=lambda c: (metric(rid, c), c in wanted))
                 if pusher is None:     # not pushed: only moves that get closer
                     here_m = metric(rid, here)
